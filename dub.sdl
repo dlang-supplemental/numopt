@@ -1,0 +1,7 @@
+name "numopt"
+description "Modern numerical computation & algorithmic optimization library for D (DMD + LDC), designed for Phobos v2/v3 & druntime upstreaming."
+authors "Ryan Johnson (amdphreak)"
+license "BSL-1.0"
+targetType "library"
+sourcePaths "source"
+importPaths "source"

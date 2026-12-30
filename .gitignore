@@ -1,0 +1,8 @@
+*
+!.gitignore
+!dub.sdl
+!README.md
+!source/
+!source/**
+!benchmarks/
+!benchmarks/**
