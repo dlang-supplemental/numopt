@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        dc: [ldc-latest, dmd-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dlang-community/setup-dlang@v1
+        with:
+          compiler: ${{ matrix.dc }}
+
+      - name: Run numopt unittests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if command -v ldc2 >/dev/null 2>&1; then
+            ldc2 -O2 -unittest -main -Isource -of=/tmp/numopt_ut source/numopt/*.d && /tmp/numopt_ut
+          else
+            dmd -O -unittest -main -Isource -of=/tmp/numopt_ut source/numopt/*.d && /tmp/numopt_ut
+          fi
+
+      - name: Run numopt unittests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem source/numopt/*.d | ForEach-Object { $_.FullName }
+          if (Get-Command ldc2 -ErrorAction SilentlyContinue) {
+            ldc2 -O2 -unittest -main -Isource -of="$env:RUNNER_TEMP\numopt_ut.exe" $files
+          } else {
+            dmd -O -unittest -main -Isource -of="$env:RUNNER_TEMP\numopt_ut.exe" $files
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\numopt_ut.exe"
+
+  test-ldc-numopt-preview:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download & verify temporary patched LDC (v1.43.0-numopt.1)
+        shell: pwsh
+        run: |
+          $tag = "v1.43.0-numopt.1"
+          $zip = "ldc2-1.43.0-numopt.1-windows-x64.zip"
+          $base = "https://github.com/dlang-supplemental/ldc/releases/download/$tag"
+          Invoke-WebRequest -Uri "$base/$zip" -OutFile "$env:RUNNER_TEMP\$zip"
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile "$env:RUNNER_TEMP\SHA256SUMS.txt"
+          $expected = (Get-Content "$env:RUNNER_TEMP\SHA256SUMS.txt" | Where-Object { $_ -match [regex]::Escape($zip) } | Select-Object -First 1).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)[0]
+          $actual = (Get-FileHash -Path "$env:RUNNER_TEMP\$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected.ToLowerInvariant() -ne $actual) {
+            throw "SHA256 mismatch for $zip (expected $expected, got $actual)"
+          }
+          Expand-Archive -Path "$env:RUNNER_TEMP\$zip" -DestinationPath "$env:RUNNER_TEMP\ldc-numopt" -Force
+
+      - name: Run numopt 11/11 unittests with patched LDC
+        shell: pwsh
+        run: |
+          $ldc = "$env:RUNNER_TEMP\ldc-numopt\bin\ldc2.exe"
+          & $ldc --version
+          $files = Get-ChildItem source/numopt/*.d | ForEach-Object { $_.FullName }
+          & $ldc -O2 -unittest -main -Isource -of="$env:RUNNER_TEMP\numopt_ut_o2.exe" $files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\numopt_ut_o2.exe"
+          & $ldc -O3 -mcpu=native -unittest -main -Isource -of="$env:RUNNER_TEMP\numopt_ut_o3.exe" $files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\numopt_ut_o3.exe"
