@@ -206,26 +206,40 @@ void main()
     }
 
     // 10. CRC32 IEEE (slicing-by-16) & CRC32C (HW SSE4.2)
+    // Chain `cchk` as seed and mutate one byte per iteration to prevent pure-hoisting / XOR cancellation.
+    // All throughput numbers use decimal SI GB/s (1e9 bytes/sec), matching rapidhash above.
     t0 = nowMs();
     uint cchk = 0;
-    foreach (r; 0 .. 1024) cchk ^= crc32Ieee(hbuf);
+    foreach (r; 0 .. 1024)
+    {
+        hbuf[r & 63] ^= 1;
+        cchk = crc32Ieee(hbuf, cchk);
+    }
     t1 = nowMs();
-    printf("numopt_crc32_ieee_64MB: %.3f ms (%.2f GB/s, chk=%u)\n", t1 - t0, 64.0 / ((t1 - t0) * 1e-3) / 1024.0, cchk);
+    printf("numopt_crc32_ieee_64MiB: %.3f ms (%.2f GB/s, chk=%u)\n", t1 - t0, (cast(double) hbuf.length * 1024.0) / ((t1 - t0) * 1e6), cchk);
 
     t0 = nowMs();
     cchk = 0;
-    foreach (r; 0 .. 1024) cchk ^= crc32c(hbuf);
+    foreach (r; 0 .. 1024)
+    {
+        hbuf[r & 63] ^= 1;
+        cchk = crc32c(hbuf, cchk);
+    }
     t1 = nowMs();
-    printf("numopt_crc32c_hw_64MB: %.3f ms (%.2f GB/s, chk=%u)\n", t1 - t0, 64.0 / ((t1 - t0) * 1e-3) / 1024.0, cchk);
+    printf("numopt_crc32c_hw_64MiB: %.3f ms (%.2f GB/s, chk=%u)\n", t1 - t0, (cast(double) hbuf.length * 1024.0) / ((t1 - t0) * 1e6), cchk);
 
-    // 11. Fast UTF-8 validate (64MB ASCII)
+    // 11. Fast UTF-8 validate (64MiB ASCII; mutate across full buffer to defeat loop peeling/hoisting)
     auto ustr = new char[65536];
     foreach (i; 0 .. ustr.length) ustr[i] = cast(char)('a' + (i % 26));
     t0 = nowMs();
     size_t vchk = 0;
-    foreach (r; 0 .. 1024) vchk += isValidUtf8(ustr) ? ustr.length : 0;
+    foreach (r; 0 .. 1024)
+    {
+        ustr[(r * 4099) & (ustr.length - 1)] = cast(char)('a' + (r % 26));
+        vchk += isValidUtf8(ustr) ? ustr.length : 0;
+    }
     t1 = nowMs();
-    printf("numopt_utf8_validate_64MB: %.3f ms (%.2f GB/s, chk=%zu)\n", t1 - t0, 64.0 / ((t1 - t0) * 1e-3) / 1024.0, vchk);
+    printf("numopt_utf8_validate_ascii_64MiB: %.3f ms (%.2f GB/s, chk=%zu)\n", t1 - t0, (cast(double) ustr.length * 1024.0) / ((t1 - t0) * 1e6), vchk);
 
     // 12. FFT (radix-4 rfft 4096 and 65536)
     foreach (n; [4096, 65536])

@@ -342,38 +342,52 @@ private static immutable SparseTerm[][48] AE_W = [
 ];
 
 /// AlphaEvolve (2025) 4x4 complex matrix multiplication using exactly 48 complex multiplications!
+/// CTFE-unrolled with sign-folded additions/subtractions: zero runtime SparseTerm[] loads,
+/// zero branches, zero integer multiplies in the hot path.
+/// Note: 48-mult trades 16 fewer complex multiplications for ~190+ extra additions/subtractions,
+/// so it is SLOWER than naive 64-mult on small scalar 4x4 `double` matrices (where mul and add
+/// have similar throughput on modern CPUs). It shines when multiplication dominates addition cost
+/// (e.g. block-recursive large matrices, BigInt/arbitrary-precision entries, or polynomial rings).
 void matmul4x4ComplexAlphaEvolve(ref const C64[16] A, ref const C64[16] B, out C64[16] C) @safe pure nothrow @nogc
 {
-    foreach (i; 0 .. 16) C[i] = C64(0, 0);
+    double[16] cr = 0.0;
+    double[16] ci = 0.0;
 
-    foreach (r; 0 .. 48)
+    static foreach (r; 0 .. 48)
+    {{
+        double ar = 0.0, ai = 0.0;
+        static foreach (ti; 0 .. AE_U[r].length)
+        {{
+            enum t = AE_U[r][ti];
+            static if (t.re2 == 1)       { ar += A[t.idx].re; ai += A[t.idx].im; }
+            else static if (t.re2 == -1) { ar -= A[t.idx].re; ai -= A[t.idx].im; }
+            static if (t.im2 == 1)       { ar -= A[t.idx].im; ai += A[t.idx].re; }
+            else static if (t.im2 == -1) { ar += A[t.idx].im; ai -= A[t.idx].re; }
+        }}
+        double br = 0.0, bi = 0.0;
+        static foreach (ti; 0 .. AE_V[r].length)
+        {{
+            enum t = AE_V[r][ti];
+            static if (t.re2 == 1)       { br += B[t.idx].re; bi += B[t.idx].im; }
+            else static if (t.re2 == -1) { br -= B[t.idx].re; bi -= B[t.idx].im; }
+            static if (t.im2 == 1)       { br -= B[t.idx].im; bi += B[t.idx].re; }
+            else static if (t.im2 == -1) { br += B[t.idx].im; bi -= B[t.idx].re; }
+        }}
+        // Single complex product for rank term r (scaled by 2*2=4; W adds another 2x -> *0.125 once at end)
+        immutable double mr = ar * br - ai * bi;
+        immutable double mi = ar * bi + ai * br;
+        static foreach (ti; 0 .. AE_W[r].length)
+        {{
+            enum t = AE_W[r][ti];
+            static if (t.re2 == 1)       { cr[t.idx] += mr; ci[t.idx] += mi; }
+            else static if (t.re2 == -1) { cr[t.idx] -= mr; ci[t.idx] -= mi; }
+            static if (t.im2 == 1)       { cr[t.idx] -= mi; ci[t.idx] += mr; }
+            else static if (t.im2 == -1) { cr[t.idx] += mi; ci[t.idx] -= mr; }
+        }}
+    }}
+    static foreach (i; 0 .. 16)
     {
-        C64 sa = C64(0, 0);
-        foreach (t; AE_U[r])
-        {
-            C64 v = A[t.idx];
-            sa.re += v.re * t.re2 - v.im * t.im2;
-            sa.im += v.re * t.im2 + v.im * t.re2;
-        }
-        C64 sb = C64(0, 0);
-        foreach (t; AE_V[r])
-        {
-            C64 v = B[t.idx];
-            sb.re += v.re * t.re2 - v.im * t.im2;
-            sb.im += v.re * t.im2 + v.im * t.re2;
-        }
-        // Each factor was scaled by 2 (stored as 2*c), so 3 factors scale by 8 -> multiply m by 0.125 once!
-        C64 m = sa * sb;
-        foreach (t; AE_W[r])
-        {
-            C[t.idx].re += m.re * t.re2 - m.im * t.im2;
-            C[t.idx].im += m.re * t.im2 + m.im * t.re2;
-        }
-    }
-    foreach (ref c; C)
-    {
-        c.re *= 0.125;
-        c.im *= 0.125;
+        C[i] = C64(cr[i] * 0.125, ci[i] * 0.125);
     }
 }
 } // end @trusted pure nothrow @nogc block

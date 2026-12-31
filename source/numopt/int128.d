@@ -6,6 +6,26 @@
  */
 module numopt.int128;
 
+version (LDC) version (X86_64)
+{
+    private ulong udiv128by64SideEffect(ulong hi, ulong lo, ulong d, out ulong rem) @trusted nothrow @nogc
+    {
+        ulong q = void;
+        ulong r = void;
+        // Not marked `pure` so LLVM emits `sideeffect` and will not hoist trapping
+        // `divq` above a caller's `if (d != 0 && hi < d)` guard under -release.
+        asm nothrow @nogc
+        {
+            "divq %4"
+            : "=a"(q), "=d"(r)
+            : "a"(lo), "d"(hi), "r"(d)
+            : "cc";
+        }
+        rem = r;
+        return q;
+    }
+}
+
 @safe pure nothrow @nogc:
 
 struct U128
@@ -38,26 +58,28 @@ U128 mul64x64(ulong a, ulong b)
     {
         version (LDC)
         {
-            // Use pure LLVM IR i128 multiply instead of inline asm so LLVM can
-            // constant-fold, LICM, schedule `mulq`/`mulx`, and avoid LDC inline-asm
-            // register-allocation bugs observed under -O1/-O2 in mulToom3.
-            import ldc.llvmasm : __ir_pure;
-            ulong lo = __ir_pure!(`
-                %a = zext i64 %0 to i128
-                %b = zext i64 %1 to i128
-                %p = mul i128 %a, %b
-                %r = trunc i128 %p to i64
-                ret i64 %r
-            `, ulong)(a, b);
-            ulong hi = __ir_pure!(`
-                %a = zext i64 %0 to i128
-                %b = zext i64 %1 to i128
-                %p = mul i128 %a, %b
-                %s = lshr i128 %p, 64
-                %r = trunc i128 %s to i64
-                ret i64 %r
-            `, ulong)(a, b);
-            return U128(lo, hi);
+            static if (is(__vector(ulong[2])))
+            {
+                // Single pure LLVM IR i128 multiply returning <2 x i64> (SSA registers,
+                // no struct-name mangling): emits one mulq/mulx with full constant-folding,
+                // LICM, and scheduling, avoiding both LDC inline-asm -O1/-O2 bugs and double calls.
+                // Guarded by `is(__vector(ulong[2]))` (LDC does not define D_SIMD on x86-64).
+                // @trusted: pure arithmetic with no memory access, traps, or poison escape.
+                import ldc.llvmasm : __ir_pure;
+                alias U64x2 = __vector(ulong[2]);
+                immutable U64x2 r = (() @trusted => __ir_pure!(`
+                    %a = zext i64 %0 to i128
+                    %b = zext i64 %1 to i128
+                    %p = mul i128 %a, %b
+                    %lo = trunc i128 %p to i64
+                    %sh = lshr i128 %p, 64
+                    %hi = trunc i128 %sh to i64
+                    %v0 = insertelement <2 x i64> poison, i64 %lo, i32 0
+                    %v1 = insertelement <2 x i64> %v0, i64 %hi, i32 1
+                    ret <2 x i64> %v1
+                `, U64x2)(a, b))();
+                return U128(r.array[0], r.array[1]);
+            }
         }
         else version (D_InlineAsm_X86_64)
         {
@@ -141,6 +163,7 @@ U128 sub128(U128 a, U128 b)
 pragma(inline, true)
 U128 shl128(U128 a, uint s)
 {
+    assert(s < 128);
     if (s == 0) return a;
     if (s >= 64) return U128(0, a.lo << (s - 64));
     return U128(a.lo << s, (a.hi << s) | (a.lo >> (64 - s)));
@@ -150,6 +173,7 @@ U128 shl128(U128 a, uint s)
 pragma(inline, true)
 U128 shr128(U128 a, uint s)
 {
+    assert(s < 128);
     if (s == 0) return a;
     if (s >= 64) return U128(a.hi >> (s - 64), 0);
     return U128((a.lo >> s) | (a.hi << (64 - s)), a.hi >> s);
@@ -166,17 +190,8 @@ ulong udiv128by64(ulong hi, ulong lo, ulong d, out ulong rem)
         {
             version (X86_64)
             {
-                ulong q = void;
-                ulong r = void;
-                asm pure nothrow @nogc @trusted
-                {
-                    "divq %4"
-                    : "=a"(q), "=d"(r)
-                    : "a"(lo), "d"(hi), "r"(d)
-                    : "cc";
-                }
-                rem = r;
-                return q;
+                alias PureDivFn = ulong function(ulong, ulong, ulong, out ulong) @trusted pure nothrow @nogc;
+                return (() @trusted => (cast(PureDivFn) &udiv128by64SideEffect)(hi, lo, d, rem))();
             }
         }
         else version (D_InlineAsm_X86_64)
@@ -236,11 +251,10 @@ ulong udiv128by64(ulong hi, ulong lo, ulong d, out ulong rem)
 struct FastDivU32
 {
     uint d;
-    uint shift;
     ulong magic;    // Lemire reciprocal ceil(2^64 / d) for direct mul-shift div/mod
     uint modInv;    // modular inverse of odd part mod 2^32 (for exact divisibility)
     uint tz;        // trailing zeros of d
-    uint maxQ;      // uint.max / (d >> tz)
+    uint maxQ;      // uint.max / divisor
 
     pure nothrow @nogc this(uint divisor)
     in (divisor > 0)
@@ -249,7 +263,7 @@ struct FastDivU32
         d = divisor;
         tz = bsf(divisor);
         immutable uint dOdd = divisor >> tz;
-        // Compute modular inverse mod 2^32 via Newton-Raphson (5 iterations for 32 bits)
+        // Odd dOdd satisfies dOdd^2 == 1 (mod 8) -> 3 bits; 4 Newton-Raphson steps: 3->6->12->24->48 >= 32.
         uint inv = dOdd;
         inv *= 2 - dOdd * inv;
         inv *= 2 - dOdd * inv;
@@ -259,7 +273,6 @@ struct FastDivU32
         maxQ = uint.max / divisor;
         // Lemire 64-bit reciprocal: ceil(2^64 / d) = floor((2^64 - 1) / d) + 1
         magic = ulong.max / divisor + 1;
-        shift = 0;
     }
 
     /// Quotient `n / d` for any uint `n`.
@@ -306,7 +319,7 @@ struct FastDivU64
         d = divisor;
         tz = bsf(divisor);
         immutable ulong dOdd = divisor >> tz;
-        // Newton-Raphson mod 2^64 (6 steps)
+        // Odd dOdd satisfies dOdd^2 == 1 (mod 8) -> 3 bits; 5 Newton-Raphson steps: 3->6->12->24->48->96 >= 64.
         ulong inv = dOdd;
         inv *= 2 - dOdd * inv;
         inv *= 2 - dOdd * inv;
@@ -345,6 +358,14 @@ if (D > 0)
 unittest
 {
     import core.int128 : Cent, mul, udivmod;
+    static Cent makeCent(ulong lo, ulong hi) @safe pure nothrow @nogc
+    {
+        Cent c;
+        c.lo = lo;
+        c.hi = hi;
+        return c;
+    }
+
     // Differential test mul64x64 & mul128 against core.int128
     ulong[6] edges = [0UL, 1UL, 2UL, 0xFFFF_FFFFUL, 0x8000_0000_0000_0000UL, ulong.max];
     foreach (a; edges)
@@ -366,7 +387,7 @@ unittest
         assert(p64.lo == r64.lo && p64.hi == r64.hi);
 
         auto p128 = mul128(U128(a, b), U128(c, d));
-        auto r128 = mul(Cent(a, b), Cent(c, d));
+        auto r128 = mul(makeCent(a, b), makeCent(c, d));
         assert(p128.lo == r128.lo && p128.hi == r128.hi);
 
         if (d > b)
@@ -374,7 +395,7 @@ unittest
             ulong rem;
             ulong q = udiv128by64(b, a, d, rem);
             Cent refRem;
-            Cent refQ = udivmod(Cent(a, b), Cent(d, 0), refRem);
+            Cent refQ = udivmod(makeCent(a, b), makeCent(d, 0), refRem);
             assert(q == refQ.lo && refQ.hi == 0 && rem == refRem.lo && refRem.hi == 0);
         }
     }

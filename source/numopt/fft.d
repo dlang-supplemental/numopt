@@ -113,6 +113,27 @@ struct FftPlan
 
         // Radix-4 fused stages (processes 2 radix-2 levels per pass!)
         immutable double sign = inverse ? -1.0 : 1.0;
+        if (!oddLog2 && n >= 4)
+        {
+            // Multiply-free len=4 base stage (twiddles are strictly {1, -i} / {1, +i}).
+            for (size_t start = 0; start < n; start += 4)
+            {
+                C64 u0 = a[start];
+                C64 t0 = a[start + 1];
+                C64 u1 = a[start + 2];
+                C64 t1 = a[start + 3];
+                C64 y0 = u0 + t0;
+                C64 y1 = u0 - t0;
+                C64 y2 = u1 + t1;
+                C64 y3 = u1 - t1;
+                C64 v3 = inverse ? C64(-y3.im, y3.re) : C64(y3.im, -y3.re);
+                a[start] = y0 + y2;
+                a[start + 2] = y0 - y2;
+                a[start + 1] = y1 + v3;
+                a[start + 3] = y1 - v3;
+            }
+            len = 16;
+        }
         while (len <= n)
         {
             immutable size_t q = len >> 2;

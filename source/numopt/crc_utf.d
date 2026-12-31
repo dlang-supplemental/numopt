@@ -83,6 +83,96 @@ private static immutable uint[256][8] CRC32C_TABLES = () {
     return t;
 }();
 
+// Precomputed GF(2) shift tables for 3-way parallel CRC32C (CHUNK = 256 bytes per lane).
+// For reflected CRC32C, advancing raw state `x` through `N` zero bytes equals linear map M^N * x.
+private uint[32] gf2MatrixSquare(const ref uint[32] mat) @safe pure nothrow @nogc
+{
+    uint[32] outM;
+    foreach (n; 0 .. 32)
+    {
+        uint v = mat[n];
+        uint sum = 0;
+        uint bit = 0;
+        while (v != 0)
+        {
+            if (v & 1) sum ^= mat[bit];
+            v >>= 1;
+            ++bit;
+        }
+        outM[n] = sum;
+    }
+    return outM;
+}
+
+private uint[32] crc32cZeroMatrix(size_t nBytes) @safe pure nothrow @nogc
+{
+    enum uint POLY = 0x82F6_3B78u;
+    uint[32] odd;
+    odd[0] = POLY;
+    uint row = 1;
+    foreach (n; 1 .. 32) { odd[n] = row; row <<= 1; }
+    // One byte = 8 zero bits (square 3 times).
+    uint[32] sq = gf2MatrixSquare(odd);
+    sq = gf2MatrixSquare(sq);
+    sq = gf2MatrixSquare(sq);
+    // Start with identity matrix; binary-exponentiate by nBytes.
+    uint[32] acc;
+    foreach (n; 0 .. 32) acc[n] = 1u << n;
+    while (nBytes > 0)
+    {
+        if (nBytes & 1)
+        {
+            uint[32] next;
+            foreach (n; 0 .. 32)
+            {
+                uint v = acc[n];
+                uint sum = 0;
+                uint bit = 0;
+                while (v != 0)
+                {
+                    if (v & 1) sum ^= sq[bit];
+                    v >>= 1;
+                    ++bit;
+                }
+                next[n] = sum;
+            }
+            acc = next;
+        }
+        sq = gf2MatrixSquare(sq);
+        nBytes >>= 1;
+    }
+    return acc;
+}
+
+private uint[256][4] buildShiftTable(size_t nBytes) @safe pure nothrow @nogc
+{
+    immutable mat = crc32cZeroMatrix(nBytes);
+    uint[256][4] tbl;
+    foreach (b; 0 .. 4)
+        foreach (v; 0 .. 256)
+        {
+            uint sum = 0;
+            foreach (bit; 0 .. 8)
+                if (v & (1u << bit))
+                    sum ^= mat[b * 8 + bit];
+            tbl[b][v] = sum;
+        }
+    return tbl;
+}
+
+private enum size_t CRC32C_LANE_BYTES = 256;
+private static immutable uint[256][4] CRC32C_SHIFT_256 = buildShiftTable(CRC32C_LANE_BYTES);
+private static immutable uint[256][4] CRC32C_SHIFT_512 = buildShiftTable(CRC32C_LANE_BYTES * 2);
+
+pragma(inline, true)
+private uint crc32cApplyShift(const ref uint[256][4] tbl, uint x) @safe pure nothrow @nogc
+{
+    return tbl[0][x & 0xFF]
+         ^ tbl[1][(x >> 8) & 0xFF]
+         ^ tbl[2][(x >> 16) & 0xFF]
+         ^ tbl[3][x >> 24];
+}
+
 version (LDC) version (X86_64)
 {
     import ldc.attributes : target;
@@ -91,19 +181,49 @@ version (LDC) version (X86_64)
     // @llvm.x86.sse42.crc32.* declarations/call sites even inside @target("sse4.2"),
     // crashing SelectionDAG under default (non-native) targets. Use direct 1-insn
     // crc32q/crc32b asm here so runtime-dispatched HW CRC32C compiles on every target.
+    // 3-way parallel striping (3 x 256 B) breaks Zen 3's 3-cycle crc32q latency chain.
     @target("sse4.2")
     private uint crc32cHwSse42(uint crc, const(ubyte)* p, size_t len) @trusted pure nothrow @nogc
     {
+        pragma(inline, true)
+        static ulong crcStep64(ulong c, ulong v) @trusted pure nothrow @nogc
+        {
+            asm pure nothrow @nogc
+            {
+                "crc32q %2, %0"
+                : "=r"(c)
+                : "0"(c), "r"(v);
+            }
+            return c;
+        }
+
+        enum size_t STRIPE = CRC32C_LANE_BYTES * 3; // 768 B
+        enum size_t LANE_U64 = CRC32C_LANE_BYTES / 8; // 32 ulongs
+        while (len >= STRIPE)
+        {
+            const(ulong)* q0 = cast(const(ulong)*) p;
+            const(ulong)* q1 = q0 + LANE_U64;
+            const(ulong)* q2 = q1 + LANE_U64;
+            ulong c0 = crc;
+            ulong c1 = 0;
+            ulong c2 = 0;
+            foreach (k; 0 .. LANE_U64)
+            {
+                c0 = crcStep64(c0, q0[k]);
+                c1 = crcStep64(c1, q1[k]);
+                c2 = crcStep64(c2, q2[k]);
+            }
+            crc = crc32cApplyShift(CRC32C_SHIFT_512, cast(uint) c0)
+                ^ crc32cApplyShift(CRC32C_SHIFT_256, cast(uint) c1)
+                ^ cast(uint) c2;
+            p += STRIPE;
+            len -= STRIPE;
+        }
+
         ulong c64 = crc;
         while (len >= 8)
         {
-            ulong v = *cast(const(ulong)*) p;
-            asm pure nothrow @nogc @trusted
-            {
-                "crc32q %2, %0"
-                : "=r"(c64)
-                : "0"(c64), "r"(v);
-            }
+            c64 = crcStep64(c64, *cast(const(ulong)*) p);
             p += 8;
             len -= 8;
         }
@@ -111,7 +231,7 @@ version (LDC) version (X86_64)
         while (len > 0)
         {
             ubyte b = *p++;
-            asm pure nothrow @nogc @trusted
+            asm pure nothrow @nogc
             {
                 "crc32b %2, %0"
                 : "=r"(crc)
@@ -120,6 +240,30 @@ version (LDC) version (X86_64)
             --len;
         }
         return ~crc;
+    }
+
+    // Direct vmovdqu + vpmovmskb avoids LDC 1.42's @target intrinsic feature-stamp bug.
+    @target("avx2")
+    private size_t skipAsciiAvx2(const(ubyte)* p, size_t n) @trusted pure nothrow @nogc
+    {
+        size_t i = 0;
+        while (i + 32 <= n)
+        {
+            uint mask = void;
+            const(ubyte)* ptr = p + i;
+            asm pure nothrow @nogc
+            {
+                "vmovdqu (%1), %%ymm0\n\tvpmovmskb %%ymm0, %0"
+                : "=r"(mask)
+                : "r"(ptr)
+                : "ymm0";
+            }
+            if (mask != 0)
+                break;
+            i += 32;
+        }
+        asm pure nothrow @nogc { "vzeroupper" : : : "ymm0"; }
+        return i;
     }
 }
 
@@ -164,6 +308,18 @@ bool isValidUtf8(scope const(char)[] bytes) @trusted pure nothrow @nogc
     size_t i = 0;
     immutable size_t n = bytes.length;
     const(ubyte)* p = cast(const(ubyte)*) bytes.ptr;
+
+    // Runtime-dispatched AVX2 32-byte ASCII fast-skip when available on LDC x86-64.
+    if (!__ctfe && n >= 32)
+    {
+        version (LDC) version (X86_64)
+        {
+            import core.cpuid : avx2;
+            if (avx2)
+                i = skipAsciiAvx2(p, n);
+            if (i >= n) return true;
+        }
+    }
 
     while (i < n)
     {
@@ -280,6 +436,40 @@ unittest
         [0xFE], [0xFF]
     ];
     foreach (bad; invalidSamples) assert(!isValidUtf8(cast(const(char)[]) bad));
+
+    // Differential CRC32C 3-way parallel SSE4.2 vs reference slicing-by-8 across stripe boundaries
+    static uint refCrc32c(scope const(ubyte)[] data, uint seed = 0)
+    {
+        uint crc = ~seed;
+        foreach (b; data)
+            crc = (crc >> 8) ^ CRC32C_TABLES[0][(crc ^ b) & 0xFF];
+        return ~crc;
+    }
+    ubyte[4096] bigBuf;
+    foreach (i, ref x; bigBuf) x = cast(ubyte)(i * 131 + 7);
+    foreach (L; [0, 1, 7, 8, 15, 255, 256, 511, 512, 767, 768, 769, 1024, 1535, 1536, 1537, 2304, 4096])
+    {
+        assert(crc32c(bigBuf[0 .. L]) == refCrc32c(bigBuf[0 .. L]));
+        assert(crc32c(bigBuf[0 .. L], 0xA5A5_5A5Au) == refCrc32c(bigBuf[0 .. L], 0xA5A5_5A5Au));
+    }
+
+    // AVX2 cross-boundary UTF-8 tests (invalid byte at offsets 30, 31, 32, 33, 63, 64, 95, 96)
+    char[128] asciiBuf;
+    asciiBuf[] = 'A';
+    assert(isValidUtf8(asciiBuf[]));
+    foreach (pos; [0, 15, 16, 30, 31, 32, 33, 63, 64, 95, 96, 127])
+    {
+        auto tmp = asciiBuf;
+        tmp[pos] = cast(char) 0x80;
+        assert(!isValidUtf8(tmp[]));
+    }
+    // Valid multi-byte spanning 32-byte AVX2 boundary (offset 31..32)
+    auto span = asciiBuf;
+    span[31] = cast(char) 0xC3;
+    span[32] = cast(char) 0xA9; // é
+    assert(isValidUtf8(span[]));
+    span[32] = cast(char) 0x20; // truncated lead at boundary
+    assert(!isValidUtf8(span[]));
 
     // GCD differential
     foreach (ulong a; [0UL, 1, 2, 12, 48, 999999937, ulong.max, ulong.max - 1])

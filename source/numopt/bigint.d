@@ -585,8 +585,11 @@ void divModBig(const(ulong)[] uIn, const(ulong)[] vIn, out ulong[] qOut, out ulo
     immutable size_t m = u.length - n;
     immutable uint shift = 63 - bsr(v[n - 1]);
 
-    auto vn = new ulong[n];
-    auto un = new ulong[u.length + 1];
+    // Stack-allocate scratch buffers for small operands (<= 1024b div / <= 2048b num) to avoid 2 GC allocs per call.
+    ulong[16] vnStack = void;
+    ulong[33] unStack = void;
+    ulong[] vn = (n <= vnStack.length) ? vnStack[0 .. n] : new ulong[n];
+    ulong[] un = (u.length + 1 <= unStack.length) ? unStack[0 .. u.length + 1] : new ulong[u.length + 1];
     if (shift == 0)
     {
         vn[] = v[];

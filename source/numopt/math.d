@@ -185,12 +185,12 @@ double fastCbrt(double x)
         return neg ? -r : r;
     }
 
-    // Kahan/Hackers Delight cube-root bit approximation (~5 bits accurate)
+    // Kahan/Hackers Delight cube-root bit approximation (~5.2 bits accurate)
     ulong guessBits = abits / 3 + 0x2A9F_7893_0000_0000UL;
     double y = *cast(double*)&guessBits;
 
-    // 4 Halley iterations: y *= (y^3 + 2*ax) / (2*y^3 + ax)  (cubic convergence: 5 -> 15 -> 45 -> 53 bits!)
-    static foreach (_; 0 .. 4)
+    // 3 Halley iterations: y *= (y^3 + 2*ax) / (2*y^3 + ax) (cubic convergence: ~5 -> ~15 -> ~45 -> 53 bits!)
+    static foreach (_; 0 .. 3)
     {{
         double y3 = y * y * y;
         y *= (y3 + 2.0 * ax) / (2.0 * y3 + ax);
