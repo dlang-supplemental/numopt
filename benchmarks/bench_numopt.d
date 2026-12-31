@@ -303,6 +303,7 @@ void main()
     t1 = nowMs();
     printf("numopt_ae48_4x4c_100k: %.3f ms (chk=%.4f)\n", t1 - t0, aechk);
 
+    foreach (i; 0 .. 16) { mA[i] = C64(i * 0.1 + 0.2, i * 0.05 - 0.1); mB[i] = C64(i * 0.07 - 0.3, i * 0.11 + 0.1); }
     t0 = nowMs();
     aechk = 0;
     foreach (r; 0 .. 100_000) { matmul4x4ComplexNaive(mA, mB, mC); aechk += mC[0].re; mA[0].re += 1e-9; }

@@ -4,7 +4,7 @@
  *   - Cache-blocked, SIMD-friendly float/double GEMM (L1/L2 blocking + microkernel)
  *   - Strassen-Winograd recursive block matmul
  *   - AlphaEvolve (2025, google-deepmind/alphaevolve) VERIFIED rank-48 4x4 complex matrix multiplication!
- *     (Beating Strassen 1969's 49 scalar multiplications — algebraic max error 0.00e+00!)
+ *     (48 complex multiplies over C vs Strassen 1969's 49 over arbitrary rings — algebraic max error 0.00e+00!)
  */
 module numopt.linalg;
 
@@ -359,6 +359,7 @@ void matmul4x4ComplexAlphaEvolve(ref const C64[16] A, ref const C64[16] B, out C
         static foreach (ti; 0 .. AE_U[r].length)
         {{
             enum t = AE_U[r][ti];
+            static assert(t.re2 >= -1 && t.re2 <= 1 && t.im2 >= -1 && t.im2 <= 1);
             static if (t.re2 == 1)       { ar += A[t.idx].re; ai += A[t.idx].im; }
             else static if (t.re2 == -1) { ar -= A[t.idx].re; ai -= A[t.idx].im; }
             static if (t.im2 == 1)       { ar -= A[t.idx].im; ai += A[t.idx].re; }
@@ -368,6 +369,7 @@ void matmul4x4ComplexAlphaEvolve(ref const C64[16] A, ref const C64[16] B, out C
         static foreach (ti; 0 .. AE_V[r].length)
         {{
             enum t = AE_V[r][ti];
+            static assert(t.re2 >= -1 && t.re2 <= 1 && t.im2 >= -1 && t.im2 <= 1);
             static if (t.re2 == 1)       { br += B[t.idx].re; bi += B[t.idx].im; }
             else static if (t.re2 == -1) { br -= B[t.idx].re; bi -= B[t.idx].im; }
             static if (t.im2 == 1)       { br -= B[t.idx].im; bi += B[t.idx].re; }
@@ -379,6 +381,7 @@ void matmul4x4ComplexAlphaEvolve(ref const C64[16] A, ref const C64[16] B, out C
         static foreach (ti; 0 .. AE_W[r].length)
         {{
             enum t = AE_W[r][ti];
+            static assert(t.re2 >= -1 && t.re2 <= 1 && t.im2 >= -1 && t.im2 <= 1);
             static if (t.re2 == 1)       { cr[t.idx] += mr; ci[t.idx] += mi; }
             else static if (t.re2 == -1) { cr[t.idx] -= mr; ci[t.idx] -= mi; }
             static if (t.im2 == 1)       { cr[t.idx] -= mi; ci[t.idx] += mr; }

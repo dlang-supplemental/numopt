@@ -184,6 +184,12 @@ double fastCbrt(double x)
         double r = fastCbrt(ax * 0x1.0p60) * 0x1.0p-20;
         return neg ? -r : r;
     }
+    if ((abits >> 52) >= 0x7FD)
+    {
+        // huge values: scale down by 2^60 so 2*y^3 and 2*ax cannot overflow in Halley
+        double r = fastCbrt(ax * 0x1.0p-60) * 0x1.0p20;
+        return neg ? -r : r;
+    }
 
     // Kahan/Hackers Delight cube-root bit approximation (~5.2 bits accurate)
     ulong guessBits = abits / 3 + 0x2A9F_7893_0000_0000UL;
@@ -281,4 +287,20 @@ unittest
     assert(maxSin <= 4, "fastSin ULP exceeded");
     assert(maxCos <= 4, "fastCos ULP exceeded");
     assert(maxCbrt <= 4, "fastCbrt ULP exceeded");
+
+    // fastCbrt edge cases: ±0.0, subnormals, min_normal, huge values near double.max, ±inf, NaN
+    assert(fastCbrt(0.0) == 0.0 && 1.0 / fastCbrt(0.0) == double.infinity);
+    assert(fastCbrt(-0.0) == 0.0 && 1.0 / fastCbrt(-0.0) == -double.infinity);
+    assert(fastCbrt(double.infinity) == double.infinity);
+    assert(fastCbrt(-double.infinity) == -double.infinity);
+    double cn = fastCbrt(double.nan); assert(cn != cn);
+    foreach (ev; [double.min_normal, -double.min_normal,
+                  double.min_normal * 0.5, -double.min_normal * 0.5,
+                  double.max, -double.max,
+                  double.max * 0.6, -double.max * 0.6])
+    {
+        double got = fastCbrt(ev);
+        double want = cCbrt(ev);
+        assert(ulpDiff(got, want) <= 4, "fastCbrt edge case ULP exceeded");
+    }
 }

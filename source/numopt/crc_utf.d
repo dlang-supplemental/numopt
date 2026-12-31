@@ -197,21 +197,29 @@ version (LDC) version (X86_64)
             return c;
         }
 
+        static ulong loadU64(const(ubyte)* ptr) @trusted pure nothrow @nogc
+        {
+            import core.stdc.string : memcpy;
+            ulong v = void;
+            memcpy(&v, ptr, 8);
+            return v;
+        }
+
         enum size_t STRIPE = CRC32C_LANE_BYTES * 3; // 768 B
         enum size_t LANE_U64 = CRC32C_LANE_BYTES / 8; // 32 ulongs
         while (len >= STRIPE)
         {
-            const(ulong)* q0 = cast(const(ulong)*) p;
-            const(ulong)* q1 = q0 + LANE_U64;
-            const(ulong)* q2 = q1 + LANE_U64;
+            const(ubyte)* p0 = p;
+            const(ubyte)* p1 = p + CRC32C_LANE_BYTES;
+            const(ubyte)* p2 = p + CRC32C_LANE_BYTES * 2;
             ulong c0 = crc;
             ulong c1 = 0;
             ulong c2 = 0;
             foreach (k; 0 .. LANE_U64)
             {
-                c0 = crcStep64(c0, q0[k]);
-                c1 = crcStep64(c1, q1[k]);
-                c2 = crcStep64(c2, q2[k]);
+                c0 = crcStep64(c0, loadU64(p0 + k * 8));
+                c1 = crcStep64(c1, loadU64(p1 + k * 8));
+                c2 = crcStep64(c2, loadU64(p2 + k * 8));
             }
             crc = crc32cApplyShift(CRC32C_SHIFT_512, cast(uint) c0)
                 ^ crc32cApplyShift(CRC32C_SHIFT_256, cast(uint) c1)
@@ -223,7 +231,7 @@ version (LDC) version (X86_64)
         ulong c64 = crc;
         while (len >= 8)
         {
-            c64 = crcStep64(c64, *cast(const(ulong)*) p);
+            c64 = crcStep64(c64, loadU64(p));
             p += 8;
             len -= 8;
         }
@@ -243,26 +251,29 @@ version (LDC) version (X86_64)
     }
 
     // Direct vmovdqu + vpmovmskb avoids LDC 1.42's @target intrinsic feature-stamp bug.
+    // Typed 32-byte "m" input expresses the exact memory read so LLVM cannot hoist or
+    // reorder stores across this pure asm; LLVM's X86 VZeroUpper pass emits vzeroupper
+    // automatically on exit from this non-inlined AVX2 function when needed.
     @target("avx2")
+    pragma(inline, false)
     private size_t skipAsciiAvx2(const(ubyte)* p, size_t n) @trusted pure nothrow @nogc
     {
         size_t i = 0;
         while (i + 32 <= n)
         {
             uint mask = void;
-            const(ubyte)* ptr = p + i;
+            const(ubyte[32])* chunk = cast(const(ubyte[32])*) (p + i);
             asm pure nothrow @nogc
             {
-                "vmovdqu (%1), %%ymm0\n\tvpmovmskb %%ymm0, %0"
+                "vmovdqu %1, %%ymm0\n\tvpmovmskb %%ymm0, %0"
                 : "=r"(mask)
-                : "r"(ptr)
+                : "m"(*chunk)
                 : "ymm0";
             }
             if (mask != 0)
                 break;
             i += 32;
         }
-        asm pure nothrow @nogc { "vzeroupper" : : : "ymm0"; }
         return i;
     }
 }
@@ -445,12 +456,14 @@ unittest
             crc = (crc >> 8) ^ CRC32C_TABLES[0][(crc ^ b) & 0xFF];
         return ~crc;
     }
-    ubyte[4096] bigBuf;
+    ubyte[4104] bigBuf;
     foreach (i, ref x; bigBuf) x = cast(ubyte)(i * 131 + 7);
     foreach (L; [0, 1, 7, 8, 15, 255, 256, 511, 512, 767, 768, 769, 1024, 1535, 1536, 1537, 2304, 4096])
     {
         assert(crc32c(bigBuf[0 .. L]) == refCrc32c(bigBuf[0 .. L]));
         assert(crc32c(bigBuf[0 .. L], 0xA5A5_5A5Au) == refCrc32c(bigBuf[0 .. L], 0xA5A5_5A5Au));
+        // Unaligned odd offset
+        assert(crc32c(bigBuf[1 .. L + 1]) == refCrc32c(bigBuf[1 .. L + 1]));
     }
 
     // AVX2 cross-boundary UTF-8 tests (invalid byte at offsets 30, 31, 32, 33, 63, 64, 95, 96)
